@@ -1,3 +1,4 @@
+const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const express = require('express');
@@ -10,17 +11,41 @@ const db = require('./db');
 const app = express();
 const server = http.createServer(app);
 const sessionMw = session({
-  secret: 'change-this-secret',
+  secret: process.env.SESSION_SECRET || 'change-this-secret',
   resave: false,
   saveUninitialized: false,
   cookie: { maxAge: 7 * 24 * 3600 * 1000 },
 });
 app.use(express.json());
 app.use(sessionMw);
-app.use(express.static(path.join(__dirname, 'public'), { setHeaders: (res) => res.set('Cache-Control', 'no-cache') }));
+
+const publicDir = path.join(__dirname, 'public');
+const staticOpts = { setHeaders: (res) => res.set('Cache-Control', 'no-cache') };
+if (fs.existsSync(publicDir)) app.use(express.static(publicDir, staticOpts));
+app.use(express.static(__dirname, staticOpts));
+
+app.get('/', (req, res) => {
+  const indexInPublic = path.join(publicDir, 'index.html');
+  const indexInRoot = path.join(__dirname, 'index.html');
+  if (fs.existsSync(indexInPublic)) return res.sendFile(indexInPublic);
+  if (fs.existsSync(indexInRoot)) return res.sendFile(indexInRoot);
+  res.status(404).send('index.html not found');
+});
+
+app.get('/favicon.ico', (req, res) => res.status(204).end());
 
 const getUser = (id) => db.prepare('SELECT id, username, rating FROM users WHERE id = ?').get(id);
 const needAuth = (req, res, next) => (req.session.userId ? next() : res.status(401).json({ error: 'Не авторизован' }));
+
+function getBotUserId() {
+  const botName = 'StockfishBot';
+  let row = db.prepare('SELECT id FROM users WHERE username = ?').get(botName);
+  if (!row) {
+    const info = db.prepare('INSERT INTO users (username, password_hash, rating) VALUES (?, ?, ?)').run(botName, 'bot-no-login', 1500);
+    row = { id: Number(info.lastInsertRowid) };
+  }
+  return row.id;
+}
 
 // ---------- REST API ----------
 app.post('/api/register', (req, res) => {
@@ -59,8 +84,41 @@ app.get('/api/games', needAuth, (req, res) => {
 });
 
 app.get('/api/games/:id', needAuth, (req, res) => {
-  const g = db.prepare(GAME_SELECT.replace('g.id,', 'g.id, g.pgn,') + ' WHERE g.id = ?').get(req.params.id);
+  const gameId = Number(req.params.id);
+  if (!Number.isInteger(gameId) || gameId <= 0) return res.status(400).json({ error: 'Некорректный ID партии' });
+  const g = db.prepare(GAME_SELECT.replace('g.id,', 'g.id, g.pgn,') + ' WHERE g.id = ?').get(gameId);
   g ? res.json(g) : res.status(404).json({ error: 'Партия не найдена' });
+});
+
+app.post('/api/games/bot', needAuth, (req, res) => {
+  const { pgn, result, reason, color, botName, botElo } = req.body || {};
+  if (!pgn || !['1-0', '0-1', '1/2-1/2'].includes(result)) {
+    return res.status(400).json({ error: 'Некорректные данные партии' });
+  }
+  const meId = req.session.userId;
+  const botId = getBotUserId();
+  const isWhite = color === 'w';
+  const whiteId = isWhite ? meId : botId;
+  const blackId = isWhite ? botId : meId;
+  const safeReason = String(reason || 'draw').slice(0, 32);
+
+  const label = `${botName || 'Бот'} (${botElo || 1500})`;
+  const chess = new Chess();
+  try { chess.loadPgn(pgn); } catch {}
+  chess.header(
+    'White', isWhite ? (getUser(meId)?.username || 'Игрок') : label,
+    'Black', isWhite ? label : (getUser(meId)?.username || 'Игрок'),
+    'WhiteElo', String(isWhite ? (getUser(meId)?.rating || 1200) : (botElo || 1500)),
+    'BlackElo', String(isWhite ? (botElo || 1500) : (getUser(meId)?.rating || 1200)),
+    'Result', result,
+    'Date', new Date().toISOString().slice(0, 10).replace(/-/g, '.')
+  );
+
+  const info = db.prepare(
+    'INSERT INTO games (white_id, black_id, pgn, result, reason, minutes, white_delta, black_delta) VALUES (?,?,?,?,?,?,0,0)'
+  ).run(whiteId, blackId, chess.pgn(), result, safeReason, 0);
+
+  res.json({ id: Number(info.lastInsertRowid) });
 });
 
 app.get('/api/leaderboard', needAuth, (req, res) => {
@@ -71,24 +129,45 @@ app.get('/api/leaderboard', needAuth, (req, res) => {
 const io = new Server(server);
 io.engine.use(sessionMw);
 
-const queue = [];          // { socket, user, minutes }
-const games = new Map();   // gameId -> game
-const userGame = new Map();// userId -> gameId
+const queue = [];
+const games = new Map();
+const userGame = new Map();
 let nextGameId = 1;
 
 const removeFromQueue = (uid) => {
   for (let i = queue.length - 1; i >= 0; i--) if (queue[i].user.id === uid) queue.splice(i, 1);
 };
 
-function snapshot(g, color) {
+function currentClocks(g, now = Date.now()) {
+  const time = { w: g.time.w, b: g.time.b };
+  const histLen = g.chess.history().length;
+  if (!g.over && histLen >= 2) {
+    const activeSide = g.chess.turn();
+    time[activeSide] = Math.max(0, time[activeSide] - Math.max(0, now - g.lastTs));
+  }
+  return time;
+}
+
+function commitClock(g, now = Date.now()) {
+  const histLen = g.chess.history().length;
+  if (g.over || histLen < 2) {
+    g.lastTs = now;
+    return null;
+  }
+  const activeSide = g.chess.turn();
+  const elapsed = Math.max(0, now - g.lastTs);
+  g.time[activeSide] = Math.max(0, g.time[activeSide] - elapsed);
+  g.lastTs = now;
+  return activeSide;
+}
+
+function snapshot(g, color, now = Date.now()) {
   const hist = g.chess.history({ verbose: true });
   const last = hist[hist.length - 1];
-  const time = { ...g.time };
-  if (!g.over && hist.length >= 2) time[g.chess.turn()] -= Date.now() - g.lastTs;
   return {
     id: g.id, color, fen: g.chess.fen(), moves: hist.map((m) => m.san),
     lastMove: last ? { from: last.from, to: last.to } : null,
-    turn: g.chess.turn(), time, minutes: g.minutes,
+    turn: g.chess.turn(), time: currentClocks(g, now), serverNow: now, minutes: g.minutes,
     white: { username: g.white.user.username, rating: g.white.user.rating },
     black: { username: g.black.user.username, rating: g.black.user.rating },
   };
@@ -133,16 +212,23 @@ function finish(g, result, reason) {
 
 function scheduleTimeout(g) {
   clearTimeout(g.timer);
-  if (g.chess.history().length < 2) return;
+  if (g.over || g.chess.history().length < 2) return;
   const side = g.chess.turn();
-  g.timer = setTimeout(() => finish(g, side === 'w' ? '0-1' : '1-0', 'timeout'), Math.max(0, g.time[side]));
+  const rem = Math.max(0, g.time[side]);
+  g.timer = setTimeout(() => {
+    if (g.over) return;
+    commitClock(g);
+    if (g.time[side] <= 0) finish(g, side === 'w' ? '0-1' : '1-0', 'timeout');
+    else scheduleTimeout(g);
+  }, rem);
 }
 
 function startGame(a, b, minutes) {
   const flip = Math.random() < 0.5;
   const [w, bl] = flip ? [a, b] : [b, a];
+  const now = Date.now();
   const g = {
-    id: nextGameId++, chess: new Chess(), minutes, over: false, drawOffer: null, timer: null, lastTs: Date.now(),
+    id: nextGameId++, chess: new Chess(), minutes, over: false, drawOffer: null, timer: null, lastTs: now,
     white: { socket: w.socket, user: getUser(w.user.id) },
     black: { socket: bl.socket, user: getUser(bl.user.id) },
     time: { w: minutes * 60000, b: minutes * 60000 },
@@ -150,7 +236,7 @@ function startGame(a, b, minutes) {
   games.set(g.id, g);
   userGame.set(g.white.user.id, g.id);
   userGame.set(g.black.user.id, g.id);
-  broadcast(g, 'game:start', (color) => snapshot(g, color));
+  broadcast(g, 'game:start', (color) => snapshot(g, color, now));
 }
 
 io.on('connection', (socket) => {
@@ -158,7 +244,6 @@ io.on('connection', (socket) => {
   const user = uid && getUser(uid);
   if (!user) { socket.emit('unauth'); socket.disconnect(true); return; }
 
-  // реконнект в активную партию
   const gid = userGame.get(uid);
   if (gid && games.get(gid)) {
     const g = games.get(gid);
@@ -184,6 +269,23 @@ io.on('connection', (socket) => {
   socket.on('cancel', () => removeFromQueue(uid));
   socket.on('disconnect', () => removeFromQueue(uid));
 
+  socket.on('game:timeout', (gameId) => {
+    const g = games.get(gameId);
+    if (!g || g.over) return;
+    const side = g.white.user.id === uid ? 'w' : g.black.user.id === uid ? 'b' : null;
+    if (!side || g.chess.history().length < 2) return;
+    const now = Date.now();
+    commitClock(g, now);
+    for (const color of ['w', 'b']) {
+      if (g.time[color] <= 0) {
+        finish(g, color === 'w' ? '0-1' : '1-0', 'timeout');
+        return;
+      }
+    }
+    broadcast(g, 'game:state', (c) => snapshot(g, c, now));
+    scheduleTimeout(g);
+  });
+
   socket.on('move', ({ gameId, from, to, promotion } = {}) => {
     const g = games.get(gameId);
     if (!g || g.over) return;
@@ -191,15 +293,15 @@ io.on('connection', (socket) => {
     if (!side || g.chess.turn() !== side) return;
     const n = g.chess.history().length;
     const now = Date.now();
-    try { g.chess.move({ from, to, promotion }); }
-    catch { return socket.emit('game:state', snapshot(g, side)); }
     if (n >= 2) {
-      g.time[side] -= now - g.lastTs;
-      if (g.time[side] <= 0) { g.chess.undo(); return finish(g, side === 'w' ? '0-1' : '1-0', 'timeout'); }
+      commitClock(g, now);
+      if (g.time[side] <= 0) return finish(g, side === 'w' ? '0-1' : '1-0', 'timeout');
     }
+    try { g.chess.move({ from, to, promotion }); }
+    catch { return socket.emit('game:state', snapshot(g, side, now)); }
     g.lastTs = now;
     g.drawOffer = null;
-    broadcast(g, 'game:state', (c) => snapshot(g, c));
+    broadcast(g, 'game:state', (c) => snapshot(g, c, now));
     if (g.chess.isGameOver()) {
       const c = g.chess;
       const result = c.isCheckmate() ? (c.turn() === 'w' ? '0-1' : '1-0') : '1/2-1/2';
@@ -212,7 +314,6 @@ io.on('connection', (socket) => {
   const sideOf = (g) => (g.white.user.id === uid ? 'w' : g.black.user.id === uid ? 'b' : null);
   const oppSocket = (g, side) => (side === 'w' ? g.black.socket : g.white.socket);
 
-  // ничья: предложить / принять / отклонить
   const offerOrAccept = (gameId, mustMatch) => {
     const g = games.get(gameId); if (!g || g.over) return;
     const side = sideOf(g); if (!side) return;
@@ -233,7 +334,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // чат в партии
   socket.on('chat', ({ gameId, text } = {}) => {
     const g = games.get(gameId); if (!g || g.over || !sideOf(g)) return;
     text = String(text || '').trim().slice(0, 200);
@@ -250,4 +350,4 @@ io.on('connection', (socket) => {
 });
 
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log(`Chess: http://localhost:${PORT}`));
+server.listen(PORT, () => console.log(`LarpChess: http://localhost:${PORT}`));

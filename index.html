@@ -3,14 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MyChess</title>
-<link rel="stylesheet" href="style.css?v=3">
+<title>LarpChess</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>♞</text></svg>">
+<link rel="stylesheet" href="style.css?v=11">
 </head>
 <body>
 
 <div id="auth" class="hidden">
   <div class="card">
-    <h1>♞ MyChess</h1>
+    <h1>♞ LarpChess</h1>
     <input id="a-user" placeholder="Ник" autocomplete="username">
     <input id="a-pass" type="password" placeholder="Пароль" autocomplete="current-password">
     <div id="a-err" class="err"></div>
@@ -21,7 +22,7 @@
 
 <div id="app" class="hidden">
   <nav>
-    <div class="logo">♞ MyChess</div>
+    <div class="logo">♞ LarpChess</div>
     <button class="nav active" data-view="play">♟ Играть</button>
     <button class="nav" data-view="history">📜 Мои партии</button>
     <button class="nav" data-view="analysis">🔍 Анализ</button>
@@ -39,7 +40,7 @@
         <div>
           <div class="pbar"><b id="top-name">Соперник</b><span id="top-clock" class="clock">--:--</span></div>
           <div id="play-board"></div>
-          <div class="pbar"><b id="bot-name">Вы</b><span id="bot-clock" class="clock">--:--</span></div>
+          <div class="pbar"><b id="bot-name">Вы</b><button id="flip-play" type="button">🔄 Перевернуть</button><span id="bot-clock" class="clock">--:--</span></div>
         </div>
         <div class="panel">
           <div id="lobby">
@@ -50,7 +51,7 @@
               <button class="tc" data-m="5">5 мин</button>
               <button class="tc" data-m="10">10 мин</button>
             </div>
-            <p id="seek-status" class="muted">Выбери контроль времени — найдём соперника. Для теста открой второй аккаунт в другом браузере / режиме инкогнито.</p>
+            <p id="seek-status" class="muted">Выбери контроль времени — найдём соперника.</p>
             <button id="cancel" class="hidden">Отмена</button>
             <hr>
             <h2>Игра с ботом <span class="muted">(25 уровней)</span></h2>
@@ -60,6 +61,13 @@
               <option value="r">Случайный цвет</option>
               <option value="w">Белые</option>
               <option value="b">Чёрные</option>
+            </select>
+            <select id="bot-tc">
+              <option value="0">Без таймера</option>
+              <option value="1">1 мин</option>
+              <option value="3" selected>3 мин</option>
+              <option value="5">5 мин</option>
+              <option value="10">10 мин</option>
             </select>
             <button id="play-bot" class="green">Играть</button>
           </div>
@@ -102,15 +110,23 @@
           <div class="navbtns">
             <button id="an-first">⏮</button><button id="an-prev">◀</button>
             <button id="an-next">▶</button><button id="an-last">⏭</button>
+            <button id="an-flip" type="button">🔄</button>
             <span id="evaltext" class="muted"></span>
           </div>
+          <div id="comment" class="comment"></div>
         </div>
         <div class="panel wide">
           <h2>Анализ партии</h2>
           <textarea id="pgn-in" rows="3" placeholder="Вставь PGN сюда (или открой партию из «Мои партии»)"></textarea>
+          <select id="an-depth">
+            <option value="10">Быстро (глубина 10)</option>
+            <option value="12" selected>Обычно (глубина 12)</option>
+            <option value="15">Точно (глубина 15, дольше)</option>
+          </select>
           <button id="an-run" class="green">Анализировать (Stockfish)</button>
           <div id="an-prog" class="muted"></div>
-          <div id="acc" class="acc"></div>
+          <div id="opening" class="opening"></div>
+          <div id="acc" class="review"></div>
           <svg id="graph" viewBox="0 0 400 80" preserveAspectRatio="none"></svg>
           <div id="an-moves" class="moves"></div>
         </div>
@@ -126,6 +142,6 @@
 </div>
 
 <script src="/socket.io/socket.io.js"></script>
-<script type="module" src="app.js?v=3"></script>
+<script type="module" src="app.js?v=11"></script>
 </body>
 </html>

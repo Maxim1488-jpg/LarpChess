@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MyChess</title>
+<link rel="stylesheet" href="style.css?v=3">
+</head>
+<body>
+
+<div id="auth" class="hidden">
+  <div class="card">
+    <h1>♞ MyChess</h1>
+    <input id="a-user" placeholder="Ник" autocomplete="username">
+    <input id="a-pass" type="password" placeholder="Пароль" autocomplete="current-password">
+    <div id="a-err" class="err"></div>
+    <button id="a-login" class="green">Войти</button>
+    <button id="a-reg">Регистрация</button>
+  </div>
+</div>
+
+<div id="app" class="hidden">
+  <nav>
+    <div class="logo">♞ MyChess</div>
+    <button class="nav active" data-view="play">♟ Играть</button>
+    <button class="nav" data-view="history">📜 Мои партии</button>
+    <button class="nav" data-view="analysis">🔍 Анализ</button>
+    <button class="nav" data-view="board">🏆 Рейтинг</button>
+    <button id="mute">🔊 Звук</button>
+    <div class="spacer"></div>
+    <div id="who"></div>
+    <button id="logout">Выйти</button>
+  </nav>
+
+  <main>
+    <!-- ИГРА -->
+    <section id="v-play">
+      <div class="row">
+        <div>
+          <div class="pbar"><b id="top-name">Соперник</b><span id="top-clock" class="clock">--:--</span></div>
+          <div id="play-board"></div>
+          <div class="pbar"><b id="bot-name">Вы</b><span id="bot-clock" class="clock">--:--</span></div>
+        </div>
+        <div class="panel">
+          <div id="lobby">
+            <h2>Играть онлайн</h2>
+            <div class="tcs">
+              <button class="tc" data-m="1">1 мин</button>
+              <button class="tc" data-m="3">3 мин</button>
+              <button class="tc" data-m="5">5 мин</button>
+              <button class="tc" data-m="10">10 мин</button>
+            </div>
+            <p id="seek-status" class="muted">Выбери контроль времени — найдём соперника. Для теста открой второй аккаунт в другом браузере / режиме инкогнито.</p>
+            <button id="cancel" class="hidden">Отмена</button>
+            <hr>
+            <h2>Игра с ботом <span class="muted">(25 уровней)</span></h2>
+            <div id="bot-grid" class="botgrid"></div>
+            <div id="bot-sel" class="muted"></div>
+            <select id="bot-color">
+              <option value="r">Случайный цвет</option>
+              <option value="w">Белые</option>
+              <option value="b">Чёрные</option>
+            </select>
+            <button id="play-bot" class="green">Играть</button>
+          </div>
+          <div id="ingame" class="hidden">
+            <h2>Партия</h2>
+            <div id="moves" class="moves"></div>
+            <div class="btns">
+              <button id="resign">🏳 Сдаться</button>
+              <button id="draw">🤝 Ничья</button>
+            </div>
+            <div id="draw-box" class="drawbox hidden">Соперник предлагает ничью
+              <div class="btns"><button id="draw-acc" class="green">Принять</button><button id="draw-dec">Отклонить</button></div>
+            </div>
+            <div id="result" class="result hidden"></div>
+            <button id="goanalyze" class="green hidden">🔍 Анализ партии</button>
+            <button id="newgame" class="hidden">Новая игра</button>
+            <div id="chat">
+              <div id="chat-log" class="chatlog"></div>
+              <div class="chatin"><input id="chat-in" maxlength="200" placeholder="Сообщение…"><button id="chat-send">➤</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ИСТОРИЯ -->
+    <section id="v-history" class="hidden">
+      <h2>Мои партии</h2>
+      <div id="hist-list" class="list"></div>
+    </section>
+
+    <!-- АНАЛИЗ -->
+    <section id="v-analysis" class="hidden">
+      <div class="row">
+        <div>
+          <div class="boardwrap">
+            <div class="evalbar"><div id="evalfill" class="evalfill"></div></div>
+            <div id="an-board"></div>
+          </div>
+          <div class="navbtns">
+            <button id="an-first">⏮</button><button id="an-prev">◀</button>
+            <button id="an-next">▶</button><button id="an-last">⏭</button>
+            <span id="evaltext" class="muted"></span>
+          </div>
+        </div>
+        <div class="panel wide">
+          <h2>Анализ партии</h2>
+          <textarea id="pgn-in" rows="3" placeholder="Вставь PGN сюда (или открой партию из «Мои партии»)"></textarea>
+          <button id="an-run" class="green">Анализировать (Stockfish)</button>
+          <div id="an-prog" class="muted"></div>
+          <div id="acc" class="acc"></div>
+          <svg id="graph" viewBox="0 0 400 80" preserveAspectRatio="none"></svg>
+          <div id="an-moves" class="moves"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- РЕЙТИНГ -->
+    <section id="v-board" class="hidden">
+      <h2>Таблица лидеров</h2>
+      <div id="lb" class="list"></div>
+    </section>
+  </main>
+</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script type="module" src="app.js?v=3"></script>
+</body>
+</html>

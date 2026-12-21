@@ -23,6 +23,7 @@ async function withNames(rows) {
   return rows.map((r) => ({ ...r, white: name[r.white_id], black: name[r.black_id], created: ts(r.created) }));
 }
 
+let botId = null;
 const GAME_COLS = 'id, white_id, black_id, result, reason, minutes, white_delta, black_delta, created';
 
 module.exports = {
@@ -43,8 +44,23 @@ module.exports = {
   async changeRating(id, delta) {
     return ok(await sb.rpc('change_rating', { uid: id, delta }));
   },
+  // вернёт { id } созданной партии
   async saveGame(g) {
-    return ok(await sb.from('games').insert(g));
+    return ok(await sb.from('games').insert(g).select('id').single());
+  },
+  // служебный пользователь для партий с ботом (создаётся при первом обращении)
+  async getBotUserId() {
+    if (botId) return botId;
+    const name = 'StockfishBot';
+    let row = ok(await sb.from('users').select('id').eq('username_lower', name.toLowerCase()).maybeSingle());
+    if (!row) {
+      const { data, error } = await sb.from('users')
+        .insert({ username: name, username_lower: name.toLowerCase(), password_hash: 'bot-no-login', rating: 1500 })
+        .select('id').single();
+      if (error && error.code !== '23505') throw new Error(error.message);
+      row = data || ok(await sb.from('users').select('id').eq('username_lower', name.toLowerCase()).maybeSingle());
+    }
+    return (botId = row.id);
   },
   async listGames(uid) {
     const rows = ok(await sb.from('games').select(GAME_COLS)

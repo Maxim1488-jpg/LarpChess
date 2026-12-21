@@ -19,6 +19,10 @@ const sessionMw = session({
 app.use(express.json());
 app.use(sessionMw);
 
+// Служебные файлы наружу не отдаём (раздача из корня проекта открыла бы исходники сервера и базы)
+const BLOCKED = /^\/(server\.js|db\.js|check\.js|migrate\.js|test\.js|package(-lock)?\.json|supabase\.sql|setup\.md|\.env.*|chess\.db.*|node_modules\/.*)$/i;
+app.use((req, res, next) => (BLOCKED.test(req.path) ? res.status(404).end() : next()));
+
 const publicDir = path.join(__dirname, 'public');
 const staticOpts = { setHeaders: (res) => res.set('Cache-Control', 'no-cache') };
 if (fs.existsSync(publicDir)) app.use(express.static(publicDir, staticOpts));
@@ -34,104 +38,95 @@ app.get('/', (req, res) => {
 
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 
-const getUser = (id) => db.prepare('SELECT id, username, rating FROM users WHERE id = ?').get(id);
+const wrap = (fn) => (req, res) =>
+  Promise.resolve(fn(req, res)).catch((e) => { console.error(e); res.status(500).json({ error: 'Ошибка сервера: ' + e.message }); });
 const needAuth = (req, res, next) => (req.session.userId ? next() : res.status(401).json({ error: 'Не авторизован' }));
 
-function getBotUserId() {
-  const botName = 'StockfishBot';
-  let row = db.prepare('SELECT id FROM users WHERE username = ?').get(botName);
-  if (!row) {
-    const info = db.prepare('INSERT INTO users (username, password_hash, rating) VALUES (?, ?, ?)').run(botName, 'bot-no-login', 1500);
-    row = { id: Number(info.lastInsertRowid) };
-  }
-  return row.id;
-}
-
 // ---------- REST API ----------
-app.post('/api/register', (req, res) => {
+app.post('/api/register', wrap(async (req, res) => {
   const { username, password } = req.body || {};
   if (!/^[A-Za-z0-9_]{3,20}$/.test(username || '')) return res.status(400).json({ error: 'Ник: 3–20 символов, латиница, цифры, _' });
   if (!password || password.length < 6) return res.status(400).json({ error: 'Пароль минимум 6 символов' });
-  if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) return res.status(409).json({ error: 'Ник уже занят' });
-  const info = db.prepare('INSERT INTO users (username, password_hash) VALUES (?, ?)').run(username, bcrypt.hashSync(password, 10));
-  req.session.userId = Number(info.lastInsertRowid);
-  res.json(getUser(req.session.userId));
-});
+  const user = await db.createUser(username, bcrypt.hashSync(password, 10));
+  if (!user) return res.status(409).json({ error: 'Ник уже занят' });
+  req.session.userId = user.id;
+  res.json(user);
+}));
 
-app.post('/api/login', (req, res) => {
+app.post('/api/login', wrap(async (req, res) => {
   const { username, password } = req.body || {};
-  const u = db.prepare('SELECT * FROM users WHERE username = ?').get(username || '');
+  const u = await db.getUserByName(username || '');
   if (!u || !bcrypt.compareSync(password || '', u.password_hash)) return res.status(401).json({ error: 'Неверный ник или пароль' });
   req.session.userId = u.id;
-  res.json(getUser(u.id));
-});
+  res.json({ id: u.id, username: u.username, rating: u.rating });
+}));
 
 app.post('/api/logout', (req, res) => req.session.destroy(() => res.json({ ok: true })));
 
-app.get('/api/me', needAuth, (req, res) => {
-  const u = getUser(req.session.userId);
+app.get('/api/me', needAuth, wrap(async (req, res) => {
+  const u = await db.getUser(req.session.userId);
   u ? res.json(u) : res.status(401).json({ error: 'Не авторизован' });
-});
+}));
 
-const GAME_SELECT = `
-  SELECT g.id, g.result, g.reason, g.minutes, g.created, g.white_delta, g.black_delta, g.white_id, g.black_id,
-         w.username AS white, b.username AS black
-  FROM games g JOIN users w ON w.id = g.white_id JOIN users b ON b.id = g.black_id`;
+app.get('/api/games', needAuth, wrap(async (req, res) => res.json(await db.listGames(req.session.userId))));
 
-app.get('/api/games', needAuth, (req, res) => {
-  const id = req.session.userId;
-  res.json(db.prepare(GAME_SELECT + ' WHERE g.white_id = ? OR g.black_id = ? ORDER BY g.id DESC LIMIT 50').all(id, id));
-});
-
-app.get('/api/games/:id', needAuth, (req, res) => {
+app.get('/api/games/:id', needAuth, wrap(async (req, res) => {
   const gameId = Number(req.params.id);
   if (!Number.isInteger(gameId) || gameId <= 0) return res.status(400).json({ error: 'Некорректный ID партии' });
-  const g = db.prepare(GAME_SELECT.replace('g.id,', 'g.id, g.pgn,') + ' WHERE g.id = ?').get(gameId);
+  const g = await db.getGame(gameId);
   g ? res.json(g) : res.status(404).json({ error: 'Партия не найдена' });
-});
+}));
 
-app.post('/api/games/bot', needAuth, (req, res) => {
+app.post('/api/games/bot', needAuth, wrap(async (req, res) => {
   const { pgn, result, reason, color, botName, botElo } = req.body || {};
   if (!pgn || !['1-0', '0-1', '1/2-1/2'].includes(result)) {
     return res.status(400).json({ error: 'Некорректные данные партии' });
   }
   const meId = req.session.userId;
-  const botId = getBotUserId();
+  const [botId, me] = await Promise.all([db.getBotUserId(), db.getUser(meId)]);
   const isWhite = color === 'w';
   const whiteId = isWhite ? meId : botId;
   const blackId = isWhite ? botId : meId;
   const safeReason = String(reason || 'draw').slice(0, 32);
+  const myName = (me && me.username) || 'Игрок', myRating = (me && me.rating) || 1200;
 
   const label = `${botName || 'Бот'} (${botElo || 1500})`;
   const chess = new Chess();
   try { chess.loadPgn(pgn); } catch {}
   chess.header(
-    'White', isWhite ? (getUser(meId)?.username || 'Игрок') : label,
-    'Black', isWhite ? label : (getUser(meId)?.username || 'Игрок'),
-    'WhiteElo', String(isWhite ? (getUser(meId)?.rating || 1200) : (botElo || 1500)),
-    'BlackElo', String(isWhite ? (botElo || 1500) : (getUser(meId)?.rating || 1200)),
+    'White', isWhite ? myName : label,
+    'Black', isWhite ? label : myName,
+    'WhiteElo', String(isWhite ? myRating : (botElo || 1500)),
+    'BlackElo', String(isWhite ? (botElo || 1500) : myRating),
     'Result', result,
     'Date', new Date().toISOString().slice(0, 10).replace(/-/g, '.')
   );
 
-  const info = db.prepare(
-    'INSERT INTO games (white_id, black_id, pgn, result, reason, minutes, white_delta, black_delta) VALUES (?,?,?,?,?,?,0,0)'
-  ).run(whiteId, blackId, chess.pgn(), result, safeReason, 0);
+  const row = await db.saveGame({
+    white_id: whiteId, black_id: blackId, pgn: chess.pgn(), result, reason: safeReason,
+    minutes: 0, white_delta: 0, black_delta: 0,
+  });
+  res.json({ id: row.id });
+}));
 
-  res.json({ id: Number(info.lastInsertRowid) });
-});
-
-app.get('/api/leaderboard', needAuth, (req, res) => {
-  res.json(db.prepare('SELECT username, rating FROM users ORDER BY rating DESC LIMIT 20').all());
-});
+app.get('/api/leaderboard', needAuth, wrap(async (req, res) => res.json(await db.leaderboard())));
 
 // ---------- Online games (Socket.IO) ----------
 const io = new Server(server);
 io.engine.use(sessionMw);
 
+// пользователь определяется до подключения, чтобы обработчики регистрировались синхронно
+io.use(async (socket, next) => {
+  try {
+    const uid = socket.request.session && socket.request.session.userId;
+    socket.data.user = uid ? await db.getUser(uid) : null;
+  } catch (e) { console.error(e); socket.data.user = null; }
+  next();
+});
+
 const queue = [];
 const games = new Map();
-const userGame = new Map();
+const userGame = new Map();   // userId -> gameId (-1 = игра создаётся)
 let nextGameId = 1;
 
 const removeFromQueue = (uid) => {
@@ -193,12 +188,9 @@ function finish(g, result, reason) {
   const dw = elo(g.white.user.rating, g.black.user.rating, sw);
   const db_ = -dw;
   g.chess.header('White', g.white.user.username, 'Black', g.black.user.username,
+    'WhiteElo', String(g.white.user.rating), 'BlackElo', String(g.black.user.rating),
     'Result', result, 'Date', new Date().toISOString().slice(0, 10).replace(/-/g, '.'));
   const pgn = g.chess.pgn();
-  db.prepare('INSERT INTO games (white_id, black_id, pgn, result, reason, minutes, white_delta, black_delta) VALUES (?,?,?,?,?,?,?,?)')
-    .run(g.white.user.id, g.black.user.id, pgn, result, reason, g.minutes, dw, db_);
-  db.prepare('UPDATE users SET rating = rating + ? WHERE id = ?').run(dw, g.white.user.id);
-  db.prepare('UPDATE users SET rating = rating + ? WHERE id = ?').run(db_, g.black.user.id);
   const payload = {
     result, reason, pgn,
     white: { old: g.white.user.rating, new: g.white.user.rating + dw },
@@ -208,6 +200,12 @@ function finish(g, result, reason) {
   userGame.delete(g.white.user.id);
   userGame.delete(g.black.user.id);
   games.delete(g.id);
+  // запись в облачную базу — в фоне, чтобы игра не ждала сеть
+  Promise.all([
+    db.saveGame({ white_id: g.white.user.id, black_id: g.black.user.id, pgn, result, reason, minutes: g.minutes, white_delta: dw, black_delta: db_ }),
+    db.changeRating(g.white.user.id, dw),
+    db.changeRating(g.black.user.id, db_),
+  ]).catch((e) => console.error('Не удалось сохранить партию в базу:', e.message));
 }
 
 function scheduleTimeout(g) {
@@ -223,14 +221,17 @@ function scheduleTimeout(g) {
   }, rem);
 }
 
-function startGame(a, b, minutes) {
-  const flip = Math.random() < 0.5;
-  const [w, bl] = flip ? [a, b] : [b, a];
+async function startGame(a, b, minutes) {
+  userGame.set(a.user.id, -1); userGame.set(b.user.id, -1);
+  let ua, ub;
+  try { [ua, ub] = await Promise.all([db.getUser(a.user.id), db.getUser(b.user.id)]); }   // свежие рейтинги
+  catch (e) { console.error(e); userGame.delete(a.user.id); userGame.delete(b.user.id); return; }
+  const pa = { socket: a.socket, user: ua }, pb = { socket: b.socket, user: ub };
+  const [w, bl] = Math.random() < 0.5 ? [pa, pb] : [pb, pa];
   const now = Date.now();
   const g = {
     id: nextGameId++, chess: new Chess(), minutes, over: false, drawOffer: null, timer: null, lastTs: now,
-    white: { socket: w.socket, user: getUser(w.user.id) },
-    black: { socket: bl.socket, user: getUser(bl.user.id) },
+    white: w, black: bl,
     time: { w: minutes * 60000, b: minutes * 60000 },
   };
   games.set(g.id, g);
@@ -240,9 +241,9 @@ function startGame(a, b, minutes) {
 }
 
 io.on('connection', (socket) => {
-  const uid = socket.request.session && socket.request.session.userId;
-  const user = uid && getUser(uid);
+  const user = socket.data.user;
   if (!user) { socket.emit('unauth'); socket.disconnect(true); return; }
+  const uid = user.id;
 
   const gid = userGame.get(uid);
   if (gid && games.get(gid)) {
